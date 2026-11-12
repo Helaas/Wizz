@@ -51,7 +51,8 @@ function rankMap(scores) {
 function recentPlayers() {
   const seen = new Map();
   for (const g of [data.current, ...data.history]) {
-    if (!g) continue;
+    // While editing a game, its own (possibly misspelt) names are not suggestions.
+    if (!g || (draft && draft.editingId === g.id)) continue;
     for (const p of g.players) {
       const k = p.name.toLocaleLowerCase();
       if (!seen.has(k)) seen.set(k, p.name);
@@ -136,9 +137,9 @@ function updateTitle(route) {
 
 // ---------- shared components ----------
 
-function topbar({ title, sub = '', menu = '' }) {
+function topbar({ title, sub = '', menu = '', back = '#/' }) {
   return `<header class="topbar">
-    <a class="icon-btn" href="#/" aria-label="${esc(t('home'))}">${icon('back')}</a>
+    <a class="icon-btn" href="${back}" aria-label="${esc(back === '#/' ? t('home') : t('back'))}">${icon('back')}</a>
     <div class="topbar-title"><h1>${esc(title)}</h1>${sub}</div>
     ${menu || '<span class="icon-btn-spacer"></span>'}
   </header>`;
@@ -234,15 +235,27 @@ function histItem(g) {
 
 // ---------- setup ----------
 
-function newDraft(from) {
+/**
+ * Setup form state. `from` prefills it from a game: for "play again" (next dealer), or
+ * with `edit` to change a game whose first round is not scored yet. `ids` tracks which
+ * existing player each row is, so bids already entered survive renames and reordering.
+ */
+function newDraft(from, { edit = false } = {}) {
   const base = from ? from.rules : data.settings.lastRules || G.DEFAULT_RULES;
   const rules = JSON.parse(JSON.stringify(base));
-  if (!from) rules.rounds = null;
+  if (!from) {
+    rules.rounds = null;
+    return { names: ['', '', ''], ids: [null, null, null], firstDealer: 0, rules, showScoring: false, editingId: null };
+  }
+  const order = G.seatOrder(from);
+  const dealerSeat = order.indexOf(edit ? G.dealerIndex(from, 0) : from.firstDealer);
   return {
-    names: from ? from.players.map((p) => p.name) : ['', '', ''],
-    firstDealer: from ? (from.firstDealer + 1) % from.players.length : 0,
+    names: order.map((p) => from.players[p].name),
+    ids: edit ? order : order.map(() => null),
+    firstDealer: edit ? dealerSeat : (dealerSeat + 1) % order.length,
     rules,
     showScoring: false,
+    editingId: edit ? from.id : null,
   };
 }
 
@@ -302,8 +315,9 @@ function viewSetup() {
   const scoreField = (field, label) => `<div class="field-row"><span>${label}</span>${stepper({ action: 'score', value: sc[field], min: 0, max: 995, label, key: `score-${field}`, attrs: `data-field="${field}"` })}</div>`;
 
   return `<div class="page setup">
-    ${topbar({ title: t('setupTitle') })}
+    ${topbar({ title: d.editingId ? t('editGameTitle') : t('setupTitle'), back: d.editingId ? '#/play' : '#/' })}
     <main class="stack">
+      ${d.editingId ? `<p class="hint center">${t('editSetupHint')}</p>` : ''}
       <section class="card">
         <div class="card-head"><h2 class="card-title">${t('players')}</h2><span class="count">${t('playerCount', { n, max: G.MAX_PLAYERS })}</span></div>
         <p class="hint">${t('seatingHint')}</p>
@@ -362,7 +376,7 @@ function viewSetup() {
 
       <div class="actionbar solo">
         <p class="error" id="setup-error" role="alert">${esc(problem)}</p>
-        <button type="button" class="btn primary big block" data-action="start" ${problem ? 'disabled' : ''}>${t('startGame')}</button>
+        <button type="button" class="btn primary big block" data-action="start" ${problem ? 'disabled' : ''}>${d.editingId ? t('saveChanges') : t('startGame')}</button>
       </div>
     </main>
   </div>`;
@@ -383,10 +397,30 @@ function refreshSetupStatus() {
 async function startGame() {
   const problem = setupProblem();
   if (problem) return toast(problem, { error: true });
-  if (data.current && !(await confirmDialog(t('replaceGameConfirm'), { okLabel: t('startGame'), danger: true }))) return;
+  const old = data.current;
+  const editing = !!(draft.editingId && old && old.id === draft.editingId);
+  if (editing && old.rounds.length) {
+    draft = null;
+    go('play', true);
+    return toast(t('errEditStarted'), { error: true });
+  }
+  if (old && !editing && !(await confirmDialog(t('replaceGameConfirm'), { okLabel: t('startGame'), danger: true }))) return;
   const names = draftNames();
-  const game = G.createGame({ names, firstDealer: draft.firstDealer, rules: draft.rules });
+  const game = G.createGame({ names, firstDealer: draft.firstDealer, rules: draft.rules, id: editing ? old.id : undefined });
   game.live = G.newLiveRound(names.length);
+  if (editing) {
+    // Same game, corrected: keep what was already entered for players who stayed.
+    game.createdAt = old.createdAt;
+    if (old.live) {
+      draft.ids.forEach((o, i) => {
+        if (o == null) return;
+        game.live.bids[i] = old.live.bids[o] ?? null;
+        game.live.tricks[i] = old.live.tricks[o] ?? null;
+        game.live.adjust[i] = game.rules.cloud ? old.live.adjust[o] || 0 : 0;
+      });
+      if (old.live.phase === 'play' && game.live.bids.every((b) => b != null)) game.live.phase = 'play';
+    }
+  }
   data.current = game;
   data.settings.lastRules = { ...game.rules, rounds: null };
   persist();
@@ -394,6 +428,7 @@ async function startGame() {
   chartFocus = null;
   rowEdit = null;
   go('play', true);
+  if (editing) toast(t('gameUpdated'));
 }
 
 // ---------- play ----------
@@ -437,6 +472,7 @@ function viewRound(game) {
       <span class="pill">${icon('cards')}${t('cards', { n: cards })}</span>
       <span class="pill">${swatch(dealer)}${esc(t('dealerIs', { name: game.players[dealer].name }))}</span>
       ${G.allCardsDealt(game, r) ? `<span class="pill warn">${t('noTrump')}</span>` : ''}
+      ${r === 0 ? `<button type="button" class="pill pill-btn" data-action="edit-setup">${icon('edit')}${t('editSetup')}</button>` : ''}
     </div>
     <ol class="steps">
       <li class="${bidPhase ? 'on' : 'done'}"><span class="step-n">${bidPhase ? '1' : icon('check')}</span>${t('stepBids')}</li>
@@ -637,14 +673,21 @@ function reopenGame(id, undoRound) {
 // ---------- scoreboard & chart ----------
 
 function viewStandings(game) {
-  const { final, hits } = G.scoreTable(game);
+  const { final, hits, played } = G.scoreTable(game);
   const R = game.rounds.length;
+  const sub = (p) => {
+    const pl = game.players[p];
+    const parts = [];
+    if (played[p]) parts.push(t('hits', { hits: hits[p], rounds: played[p] }));
+    if (pl.joinedAt) parts.push(t('joinedNote', { r: pl.joinedAt + 1, n: fmt(pl.startScore || 0) }));
+    return parts.length ? `<span class="muted small">${esc(parts.join(' · '))}</span>` : '';
+  };
   const rows = G.ranking(final)
     .map(
       (e) => `<li class="stand">
       <span class="stand-rank${R && e.rank <= 3 ? ` r${e.rank}` : ''}">${e.rank}</span>
       ${swatch(e.player)}
-      <span class="stand-name"><span class="clamp">${esc(game.players[e.player].name)}</span>${R ? `<span class="muted small">${t('hits', { hits: hits[e.player], rounds: R })}</span>` : ''}</span>
+      <span class="stand-name"><span class="clamp">${esc(game.players[e.player].name)}</span>${sub(e.player)}</span>
       <span class="stand-score">${fmt(e.score)}</span>
     </li>`
     )
@@ -666,6 +709,13 @@ function boardTable(game, isLive) {
     const round = game.rounds[r];
     const cells = game.players
       .map((_, p) => {
+        if (!G.inRound(game, p, r)) {
+          // The row before a late joiner's first round shows the score they start with.
+          if (r === G.joinedAt(game, p) - 1) {
+            return `<td class="na start"><span class="cum">${fmt(game.players[p].startScore || 0)}</span><span class="meta">${t('startShort')}</span></td>`;
+          }
+          return `<td class="na" title="${esc(t('notPlayed'))}">–</td>`;
+        }
         const eb = G.effectiveBid(round, p);
         const tr = round.tricks[p];
         const adj = (round.adjust && round.adjust[p]) || 0;
@@ -829,7 +879,12 @@ function openMenu() {
     className: 'sheet',
     title: t('menu'),
     body: () => `<div class="menu">
-      <button type="button" class="menu-item" data-action="m-rename">${icon('user')}<span>${t('renamePlayers')}</span></button>
+      ${
+        R
+          ? `<button type="button" class="menu-item" data-action="m-add">${icon('plus')}<span>${t('addPlayer')}</span></button>
+             <button type="button" class="menu-item" data-action="m-rename">${icon('user')}<span>${t('renamePlayers')}</span></button>`
+          : `<button type="button" class="menu-item" data-action="m-edit-setup">${icon('edit')}<span>${t('editSetup')}</span></button>`
+      }
       ${R ? `<button type="button" class="menu-item" data-action="m-undo">${icon('undo')}<span>${t('undoLastRound')}</span></button>` : ''}
       <button type="button" class="menu-item" data-action="m-rules">${icon('rules')}<span>${t('activeRules')}</span></button>
       ${
@@ -845,6 +900,12 @@ function openMenu() {
       if (a === 'm-rename') {
         closeDialog();
         openRename(game);
+      } else if (a === 'm-add') {
+        closeDialog();
+        openAddPlayer(game);
+      } else if (a === 'm-edit-setup') {
+        closeDialog();
+        actions['edit-setup']();
       } else if (a === 'm-undo') {
         closeDialog();
         G.undoLastRound(game);
@@ -873,16 +934,20 @@ function openMenu() {
 
 function openRename(game) {
   let error = '';
+  const values = game.players.map((pl) => pl.name);
   openDialog({
     title: t('renamePlayers'),
     body: () =>
-      game.players
-        .map((pl, p) => `<label class="field">${swatch(p)}<input class="input" type="text" data-rename="${p}" value="${esc(pl.name)}" maxlength="24" autocomplete="off" aria-label="${esc(t('playerN', { n: p + 1 }))}"></label>`)
+      G.seatOrder(game)
+        .map((p) => `<label class="field">${swatch(p)}<input class="input" type="text" data-rename="${p}" value="${esc(values[p])}" maxlength="24" autocomplete="off" aria-label="${esc(t('playerN', { n: p + 1 }))}" data-key="rename-${p}"></label>`)
         .join('') + `<p class="error" role="alert">${esc(error)}</p>`,
     footer: () => dlgButtons(t('save')),
+    onInput(el) {
+      if (el.dataset.rename != null) values[Number(el.dataset.rename)] = el.value;
+    },
     onAction(a) {
       if (a !== 'dlg-ok') return;
-      const names = [...$dlg.querySelectorAll('[data-rename]')].map((el, p) => el.value.trim() || game.players[p].name);
+      const names = values.map((v, p) => v.trim() || game.players[p].name);
       const lower = names.map((s) => s.toLocaleLowerCase());
       if (new Set(lower).size !== lower.length) {
         error = t('duplicateNames');
@@ -894,6 +959,81 @@ function openRename(game) {
       persist();
       closeDialog();
       render();
+    },
+  });
+}
+
+/** A player joins a game in progress: name, seat, and a start score of 0 or the average. */
+function openAddPlayer(game) {
+  const can = G.canAddPlayer(game);
+  if (!can.ok) return toast(t(can.code, can.params), { error: true });
+  const n = game.players.length;
+  const r = game.rounds.length;
+  const seats = G.seatOrder(game);
+  const avg = G.averageScore(game);
+  const from = G.totalRounds(game);
+  const to = G.totalRounds({ ...game, players: [...game.players, { name: '' }] });
+  const placeholder = t('playerN', { n: n + 1 });
+  const st = { name: '', after: seats[seats.length - 1], start: null, error: '' };
+  openDialog({
+    title: t('addPlayer'),
+    body: () => {
+      const seatChips = seats
+        .map(
+          (p) => `<button type="button" class="chip wide${st.after === p ? ' on' : ''}" aria-pressed="${st.after === p}" data-action="ap-after" data-p="${p}" data-key="ap-after-${p}">${swatch(p)}<span>${esc(game.players[p].name)}</span></button>`
+        )
+        .join('');
+      const option = (key, title, desc) => `<button type="button" class="option${st.start === key ? ' on' : ''}" aria-pressed="${st.start === key}" data-action="ap-start" data-v="${key}" data-key="ap-start-${key}">
+          <span class="option-radio" aria-hidden="true"></span>
+          <span class="option-text"><span class="option-title">${title}</span>${desc ? `<span class="option-desc">${desc}</span>` : ''}</span>
+          <span class="option-value">${fmt(key === 'avg' ? avg : 0)}</span>
+        </button>`;
+      const notes = [t('joinsFrom', { r: r + 1 })];
+      if (to !== from) notes.push(t('roundsChange', { players: n + 1, from, to }));
+      if (G.liveHasEntries(game)) notes.push(t('liveCleared', { players: n + 1 }));
+      return `<label class="field-col"><span class="label">${t('playerName')}</span>
+          <input class="input" type="text" data-ap-name value="${esc(st.name)}" placeholder="${esc(placeholder)}" maxlength="24" autocomplete="off" autocapitalize="words" spellcheck="false" data-key="ap-name"></label>
+        <div><p class="label">${t('sitsAfter')}</p><div class="chip-row">${seatChips}</div></div>
+        <div><p class="label">${t('startScore')}</p><div class="options">
+          ${option('zero', t('startZero'), '')}
+          ${option('avg', t('startAverage'), t('startAverageHint'))}
+        </div></div>
+        <ul class="notes">${notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+        <p class="error" role="alert">${esc(st.error)}</p>`;
+    },
+    footer: () => `<button type="button" class="btn ghost" data-action="dlg-cancel">${t('cancel')}</button>
+      <button type="button" class="btn primary" data-action="dlg-ok" ${st.start ? '' : 'disabled'}>${t('addPlayer')}</button>`,
+    onInput(el) {
+      if (el.dataset.apName != null) st.name = el.value;
+    },
+    onAction(a, el) {
+      if (a === 'ap-after') {
+        st.after = Number(el.dataset.p);
+        renderDialog();
+      } else if (a === 'ap-start') {
+        st.start = el.dataset.v;
+        st.error = '';
+        renderDialog();
+      } else if (a === 'dlg-ok') {
+        const name = st.name.trim() || placeholder;
+        if (game.players.some((pl) => pl.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+          st.error = t('duplicateNames');
+          renderDialog();
+          return;
+        }
+        const startScore = st.start === 'avg' ? avg : 0;
+        const res = G.addPlayer(game, { name, after: st.after, startScore });
+        if (!res.ok) {
+          st.error = t(res.code, res.params);
+          renderDialog();
+          return;
+        }
+        rowEdit = null;
+        persist();
+        closeDialog();
+        go('play', true);
+        toast(t('playerAdded', { name, n: fmt(startScore) }));
+      }
     },
   });
 }
@@ -1038,6 +1178,10 @@ const actions = {
     draft = newDraft();
     go('setup');
   },
+  'edit-setup': () => {
+    draft = newDraft(data.current, { edit: true });
+    go('setup');
+  },
   continue: () => go('play'),
   tab: (el) => go(el.dataset.to, true),
   menu: () => openMenu(),
@@ -1046,19 +1190,24 @@ const actions = {
   'add-player': () => {
     if (draft.names.length >= G.MAX_PLAYERS) return;
     draft.names.push('');
+    draft.ids.push(null);
     pendingFocus = `name-${draft.names.length - 1}`;
     render();
   },
   'add-recent': (el) => {
     const empty = draft.names.findIndex((s) => !s.trim());
     if (empty >= 0) draft.names[empty] = el.dataset.name;
-    else if (draft.names.length < G.MAX_PLAYERS) draft.names.push(el.dataset.name);
+    else if (draft.names.length < G.MAX_PLAYERS) {
+      draft.names.push(el.dataset.name);
+      draft.ids.push(null);
+    }
     render();
   },
   remove: (el) => {
     const i = Number(el.dataset.i);
     if (draft.names.length <= G.MIN_PLAYERS) return;
     draft.names.splice(i, 1);
+    draft.ids.splice(i, 1);
     if (draft.firstDealer === i) draft.firstDealer = 0;
     else if (draft.firstDealer > i) draft.firstDealer--;
     render();
@@ -1068,6 +1217,7 @@ const actions = {
     const j = i + Number(el.dataset.dir);
     if (j < 0 || j >= draft.names.length) return;
     [draft.names[i], draft.names[j]] = [draft.names[j], draft.names[i]];
+    [draft.ids[i], draft.ids[j]] = [draft.ids[j], draft.ids[i]];
     if (draft.firstDealer === i) draft.firstDealer = j;
     else if (draft.firstDealer === j) draft.firstDealer = i;
     pendingFocus = `${Number(el.dataset.dir) < 0 ? 'up' : 'down'}-${j}`;
@@ -1198,6 +1348,7 @@ document.addEventListener('click', async (e) => {
 
 document.addEventListener('input', (e) => {
   const el = e.target;
+  if (dlg && dlg.onInput && $dlg.contains(el)) return dlg.onInput(el);
   if (el.dataset.input === 'name' && draft) {
     draft.names[Number(el.dataset.i)] = el.value;
     refreshSetupStatus();

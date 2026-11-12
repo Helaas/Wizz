@@ -15,6 +15,8 @@ The app is a small static web app with no build step and no server. Games are sa
 - **Scoreboard** with each player's running total, bid/tricks and points per round. Tap a round number to correct it, at any time, even after the game ends.
 - **Chart** of every player's score over the rounds, with a tooltip per round and tap-to-highlight.
 - **Standings** with ties and each player's count of correct bids.
+- **Fix the setup before round 1:** *Edit players & rules* reopens the setup with everything filled in. You can fix a typo, add, remove or reorder players, or change the dealer or rules, and bids already entered are kept.
+- **Add a player mid-game** (*Menu → Add player*): choose their seat and whether they start at 0 or at the average of the current players (rounded down). They play from the current round on. More players means fewer rounds fit in the deck, and the dialog shows the new total.
 - **Undo** the last round, **rename** players, **end early**, and **play again** with the same table.
 - **History** of finished games.
 - English, Nederlands and Deutsch; light and dark theme; keeps the screen awake while playing (where supported).

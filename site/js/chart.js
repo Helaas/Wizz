@@ -35,15 +35,16 @@ export function drawChart(root, game, state = {}) {
     root.innerHTML = `<p class="empty">${t('chartEmpty')}</p>`;
     return;
   }
-  const { totals, deltas } = G.scoreTable(game);
-  const series = game.players.map((_, p) => [0, ...totals.map((row) => row[p])]);
+  const { deltas } = G.scoreTable(game);
+  // Score after 0..R rounds per player; null before a late joiner's first round.
+  const series = G.scoreSeries(game);
   const focus = state.focus ?? null;
 
   const W = Math.max(280, Math.floor(root.clientWidth || 600));
   const H = Math.round(Math.min(380, Math.max(240, W * 0.55)));
   const direct = n <= 4; // few series: label line ends directly as well as in the legend
   const m = { t: 14, r: direct ? 84 : 14, b: 30, l: 46 };
-  const all = series.flat();
+  const all = series.flat().filter((v) => v != null);
   const ticks = niceTicks(Math.min(0, ...all), Math.max(0, ...all));
   const lo = ticks[0];
   const hi = ticks[ticks.length - 1];
@@ -69,7 +70,15 @@ export function drawChart(root, game, state = {}) {
   // Lines: draw the focused one last so it sits on top.
   const order = [...series.keys()].sort((a, b) => (a === focus) - (b === focus));
   for (const p of order) {
-    const d = series[p].map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
+    let started = false;
+    const d = series[p]
+      .map((v, i) => {
+        if (v == null) return '';
+        const cmd = started ? 'L' : 'M';
+        started = true;
+        return `${cmd}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+      })
+      .join('');
     const cls = ['line', isAlt(p) ? 'alt' : '', focus != null && focus !== p ? 'dim' : ''].join(' ');
     svg += `<path class="${cls}" style="${playerStyle(p)}" d="${d}"/>`;
   }
@@ -121,12 +130,15 @@ export function drawChart(root, game, state = {}) {
     xhair.setAttribute('x1', x(idx));
     xhair.setAttribute('x2', x(idx));
     hdots.forEach((c, p) => {
+      const v = series[p][idx];
+      c.style.display = v == null ? 'none' : '';
       c.setAttribute('cx', x(idx));
-      c.setAttribute('cy', y(series[p][idx]));
+      c.setAttribute('cy', y(v ?? 0));
       c.classList.toggle('dim', focus != null && focus !== p);
     });
     const rows = series
       .map((s, p) => ({ p, v: s[idx], d: idx ? deltas[idx - 1][p] : null }))
+      .filter((row) => row.v != null)
       .sort((a, b) => b.v - a.v || a.p - b.p);
     tip.innerHTML = `<div class="tip-title">${idx ? t('afterRound', { r: idx }) : t('start')}</div>` +
       rows

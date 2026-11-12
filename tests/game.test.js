@@ -176,3 +176,109 @@ test('rules are normalized', () => {
   assert.deepEqual(r.scoring, { base: 0, perTrick: 12, penalty: 10 });
   assert.equal(G.normalizeRules({ deckSize: 4 }, 10).deckSize, 10, 'deck holds at least one card per player');
 });
+
+// ---------- players joining mid-game ----------
+
+/** Play `count` rounds where everyone bids 0 and the first bidder takes every trick. */
+function playRounds(g, count) {
+  for (let k = 0; k < count; k++) {
+    const r = g.rounds.length;
+    const order = G.biddingOrder(g, r);
+    g.live = g.live && !G.liveHasEntries(g) ? g.live : { ...G.newLiveRound(g.players.length), dealer: g.live?.dealer };
+    for (const p of order) {
+      g.live.bids[p] = 0;
+      g.live.tricks[p] = p === order[0] ? r + 1 : 0;
+    }
+    const res = G.commitLiveRound(g, 1);
+    assert.equal(res.ok, true, JSON.stringify(res));
+  }
+}
+
+test('a player joins mid-game: seats, dealer rotation and bidding order', () => {
+  const g = game(4); // A0 B1 C2 D3, A deals first
+  playRounds(g, 2); // dealers A, B
+  assert.equal(G.dealerIndex(g, 2), 2, 'C deals round 3');
+  assert.equal(G.addPlayer(g, { name: 'E', after: 1, startScore: 0 }).ok, true); // E sits between B and C
+  assert.deepEqual(G.seatOrder(g), [0, 1, 4, 2, 3]);
+  assert.equal(G.dealerIndex(g, 0), 0, 'earlier dealers do not change');
+  assert.equal(G.dealerIndex(g, 1), 1);
+  assert.equal(G.dealerIndex(g, 2), 2, 'current round keeps its dealer');
+  assert.deepEqual(G.biddingOrder(g, 2), [3, 0, 1, 4, 2], 'E bids this round, C (dealer) last');
+  assert.deepEqual(G.biddingOrder(g, 0), [1, 2, 3, 0], 'E is not in earlier rounds');
+  assert.equal(G.totalRounds(g), 12, '5 players: 12 rounds');
+  playRounds(g, 4); // rounds 3-6 dealt by C, D, A, B
+  assert.equal(G.dealerIndex(g, 6), 4, 'E deals after B');
+});
+
+test('a late joiner starts with the chosen score and only scores rounds they play', () => {
+  const g = game(3);
+  playRounds(g, 2);
+  // Each round: first bidder bid 0 but took every trick (−10 per trick), others +20.
+  const before = G.scoreTable(g).final;
+  const avg = G.averageScore(g);
+  assert.equal(avg, Math.floor((before[0] + before[1] + before[2]) / 3));
+  G.addPlayer(g, { name: 'Late', startScore: avg });
+  const t0 = G.scoreTable(g);
+  assert.equal(t0.final[3], avg, 'joins with the average before playing');
+  assert.equal(t0.played[3], 0);
+  playRounds(g, 1);
+  const t1 = G.scoreTable(g);
+  assert.equal(t1.deltas[0][3], null, 'no points for rounds before joining');
+  assert.equal(t1.totals[1][3], null);
+  assert.equal(t1.totals[2][3], avg + t1.deltas[2][3]);
+  assert.equal(t1.played[3], 1);
+  const series = G.scoreSeries(g);
+  assert.deepEqual(series[3], [null, null, avg, avg + t1.deltas[2][3]]);
+  assert.deepEqual(series[0].slice(0, 2), [0, t1.totals[0][0]]);
+});
+
+test('average start score is rounded down, also below zero', () => {
+  const g = game(3);
+  g.rounds.push({ bids: [1, 0, 0], tricks: [0, 1, 0], adjust: [0, 0, 0] }); // −10, −10, +20 → avg 0
+  g.rounds.push({ bids: [0, 2, 0], tricks: [0, 0, 2], adjust: [0, 0, 0] }); // +20, −20, −20
+  assert.deepEqual(G.scoreTable(g).final, [10, -30, 0]);
+  assert.equal(G.averageScore(g), -7, '−20 / 3 = −6.67 rounds down to −7');
+});
+
+test('joining clears the round in progress and needs room in the deck', () => {
+  const g = game(4);
+  g.live = G.newLiveRound(4);
+  g.live.bids = [0, 1, null, null];
+  assert.equal(G.liveHasEntries(g), true);
+  G.addPlayer(g, { name: 'E' });
+  assert.equal(g.live.bids.length, 5);
+  assert.equal(G.liveHasEntries(g), false);
+
+  const full = game(10);
+  assert.equal(G.canAddPlayer(full).code, 'errMaxPlayers');
+  const late = game(6); // 10 rounds; with 7 players only 8
+  playRounds(late, 7);
+  assert.equal(G.canAddPlayer(late).ok, true, 'round 8 still fits 7 players');
+  playRounds(late, 1);
+  assert.equal(G.canAddPlayer(late).code, 'errNoRoundsLeft');
+});
+
+test('undoing the round before a join leaves the joiner out of it', () => {
+  const g = game(3);
+  playRounds(g, 2);
+  G.addPlayer(g, { name: 'D' });
+  G.undoLastRound(g);
+  assert.equal(g.rounds.length, 1);
+  assert.deepEqual(G.biddingOrder(g, 1).includes(3), false);
+  assert.equal(G.validateRound(g, 1, g.live).ok, true, 'reopened round still validates without D');
+  assert.equal(G.commitLiveRound(g, 1).ok, true);
+  assert.equal(G.biddingOrder(g, 2).includes(3), true, 'D plays from round 3');
+});
+
+test('games saved before dealers were recorded keep their dealers when a player joins', () => {
+  const g = game(4, {}, 2); // C deals first
+  // Rounds as the previous version saved them: no `dealer` field.
+  g.rounds.push({ bids: [0, 0, 0, 1], tricks: [0, 0, 0, 1], adjust: [0, 0, 0, 0] });
+  g.rounds.push({ bids: [0, 0, 1, 1], tricks: [0, 0, 1, 1], adjust: [0, 0, 0, 0] });
+  assert.deepEqual([0, 1, 2].map((r) => G.dealerIndex(g, r)), [2, 3, 0], 'plain rotation');
+  G.addPlayer(g, { name: 'E', after: 2 });
+  assert.deepEqual([0, 1, 2].map((r) => G.dealerIndex(g, r)), [2, 3, 0], 'unchanged after E sits down');
+  assert.equal(G.dealerIndex(g, 3), 1);
+  assert.equal(G.dealerIndex(g, 4), 2);
+  assert.equal(G.dealerIndex(g, 5), 4, 'E deals after C');
+});
