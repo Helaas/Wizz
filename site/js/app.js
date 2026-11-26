@@ -477,7 +477,8 @@ function viewRound(game) {
     <ol class="steps">
       <li class="${bidPhase ? 'on' : 'done'}"><span class="step-n">${bidPhase ? '1' : icon('check')}</span>${t('stepBids')}</li>
       <li class="${bidPhase ? '' : 'on'}"><span class="step-n">2</span>${t('stepTricks')}</li>
-    </ol>`;
+    </ol>
+    ${bidPhase && game.rules.cloud ? `<p class="hint center cloud-hint">${icon('cloud')}<span>${t('cloudBidHint')}</span></p>` : ''}`;
 
   const rows = order
     .map((p) => {
@@ -552,14 +553,17 @@ function bidEditPanel(game, r, live, p, cards) {
       <button type="button" class="link" data-action="panel-close">${t('done')}</button></div>
     ${numberPicker('fix-bid', p, live.bids[p], cards, { forbidden, label: t('editBidLabel', { name }) })}
     ${forbidden != null ? `<p class="hint">${esc(t('forbiddenHint', { name, n: forbidden }))}</p>` : ''}
+    ${
+      game.rules.cloud
+        ? `<div class="panel-sub"><p class="panel-label">${icon('cloud')}${esc(t('cloudAsk', { name }))}</p>${cloudChoices(game, r, live, p)}</div>`
+        : ''
+    }
   </div>`;
 }
 
-/** Cloud card: the player who wins the cloud trick picks a new bid, one up or one down. */
-function cloudPanel(game, r, live, p) {
-  const name = game.players[p].name;
+/** Buttons for the cloud bid change of player `p` (+1 / −1, and removing it). */
+function cloudChoices(game, r, live, p) {
   const cur = live.adjust[p] || 0;
-  const holder = live.adjust.findIndex((a, q) => a && q !== p);
   const btns = G.cloudOptions(game, r, live, p)
     .filter((o) => o !== 0)
     .map(
@@ -569,11 +573,18 @@ function cloudPanel(game, r, live, p) {
   const remove = cur
     ? `<button type="button" class="chip wide ghost" data-action="set-cloud" data-p="${p}" data-adj="0" data-key="set-cloud-${p}-0">${t('cloudRemove')}</button>`
     : '';
+  const holder = live.adjust.findIndex((a, q) => a && q !== p);
+  return `<div class="chip-row">${btns}${remove}</div>
+    ${holder >= 0 ? `<p class="hint">${esc(t('cloudMoves', { name: game.players[holder].name }))}</p>` : ''}`;
+}
+
+/** Cloud card: the player who wins the cloud trick picks a new bid, one up or one down. */
+function cloudPanel(game, r, live, p) {
+  const name = game.players[p].name;
   return `<div class="row-panel">
     <div class="panel-head"><p class="panel-label">${icon('cloud')}${esc(t('cloudPrompt', { name }))}</p>
       <button type="button" class="link" data-action="panel-close">${t('cancel')}</button></div>
-    <div class="chip-row">${btns}${remove}</div>
-    ${holder >= 0 ? `<p class="hint">${esc(t('cloudMoves', { name: game.players[holder].name }))}</p>` : ''}
+    ${cloudChoices(game, r, live, p)}
   </div>`;
 }
 

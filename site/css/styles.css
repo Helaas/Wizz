@@ -1128,6 +1128,29 @@ button.bid-pill.on {
   background: var(--accent);
 }
 
+.panel-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.cloud-hint {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  margin-top: -4px;
+}
+
+.cloud-hint .icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+}
+
 .rules-edit {
   margin-top: 6px;
   padding-top: 12px;
