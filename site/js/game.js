@@ -7,6 +7,8 @@
 //   games where nobody joined later, which means seats follow the player order.
 // - A player who joins mid-game has `joinedAt` (the 0-based round they first play) and
 //   `startScore`. Rounds played before they joined simply have no entry for them.
+// - A player who leaves gets `leftAt` (the first round they no longer play). Their score
+//   stays frozen and they keep their seat, but they no longer bid or deal.
 // - Every scored round records its `dealer`, so adding a seat later never changes who
 //   dealt earlier rounds. Older saved games without it fall back to plain rotation.
 
@@ -82,7 +84,7 @@ export function createGame({ names, firstDealer = 0, rules = DEFAULT_RULES, id, 
 }
 
 export function totalRounds(game) {
-  const max = maxRounds(game.players.length, game.rules.deckSize);
+  const max = maxRounds(activePlayers(game).length, game.rules.deckSize);
   const r = game.rules.rounds;
   return r ? Math.min(Math.max(1, r), max) : max;
 }
@@ -94,8 +96,20 @@ export const cardsInRound = (roundIndex) => roundIndex + 1;
 
 export const joinedAt = (game, p) => game.players[p].joinedAt || 0;
 
+export const leftAt = (game, p) => game.players[p].leftAt ?? null;
+
+/** Still in the game (has not left). */
+export const isActive = (game, p) => leftAt(game, p) == null;
+
+export function activePlayers(game) {
+  return game.players.map((_, p) => p).filter((p) => isActive(game, p));
+}
+
 /** Did player `p` take part in round `roundIndex`? */
-export const inRound = (game, p, roundIndex) => joinedAt(game, p) <= roundIndex;
+export const inRound = (game, p, roundIndex) => {
+  const left = leftAt(game, p);
+  return joinedAt(game, p) <= roundIndex && (left == null || roundIndex < left);
+};
 
 export function playersInRound(game, roundIndex) {
   return game.players.map((_, p) => p).filter((p) => inRound(game, p, roundIndex));
@@ -107,9 +121,15 @@ export function seatOrder(game) {
   return Array.isArray(s) && s.length === game.players.length ? s.slice() : game.players.map((_, p) => p);
 }
 
-export function nextSeat(game, p) {
+/** Next seat clockwise after `p`; with a round given, skips players not in that round. */
+export function nextSeat(game, p, roundIndex = null) {
   const s = seatOrder(game);
-  return s[(s.indexOf(p) + 1) % s.length];
+  const i = s.indexOf(p);
+  for (let k = 1; k <= s.length; k++) {
+    const q = s[(i + k) % s.length];
+    if (roundIndex == null || inRound(game, q, roundIndex)) return q;
+  }
+  return p;
 }
 
 /** Dealer of a round: recorded for played rounds, otherwise the seat after the previous dealer. */
@@ -119,7 +139,7 @@ export function dealerIndex(game, roundIndex) {
   else if (roundIndex === game.rounds.length && game.live) stored = game.live.dealer;
   if (stored != null) return stored;
   if (roundIndex === 0) return game.firstDealer;
-  return nextSeat(game, dealerIndex(game, roundIndex - 1));
+  return nextSeat(game, dealerIndex(game, roundIndex - 1), roundIndex);
 }
 
 /** Players in bidding order: starts left of the dealer, the dealer bids last. */
@@ -224,8 +244,9 @@ export function validateTricks(game, roundIndex, round) {
     const a = adjust[p] || 0;
     if (a === 0) continue;
     if (!game.rules.cloud || (a !== 1 && a !== -1)) return fail('errCloud');
+    // The new bid may exceed the cards in the round (bid everything, then win the cloud).
     const eb = round.bids[p] + a;
-    if (eb < 0 || eb > cards || tricks[p] < 1) return fail('errCloud');
+    if (eb < 0 || eb > cards + 1 || tricks[p] < 1) return fail('errCloud');
     changed.push(p);
   }
   if (changed.length > 1) return fail('errCloud');
@@ -237,12 +258,13 @@ export function validateRound(game, roundIndex, round) {
   return b.ok ? validateTricks(game, roundIndex, round) : b;
 }
 
-/** Cloud adjustments the given player could make this round, in toggle order. */
+/**
+ * Cloud adjustments the given player could make this round, in toggle order. Up is
+ * always possible, even past the number of cards; down only from a bid of 1 or more.
+ */
 export function cloudOptions(game, roundIndex, round, p) {
   if (!game.rules.cloud || round.bids[p] == null) return [0];
-  const cards = cardsInRound(roundIndex);
-  const opts = [0];
-  if (round.bids[p] + 1 <= cards) opts.push(1);
+  const opts = [0, 1];
   if (round.bids[p] - 1 >= 0) opts.push(-1);
   return opts;
 }
@@ -280,7 +302,7 @@ export function scoreTable(game) {
   return { deltas, totals, final, hits, played };
 }
 
-/** Score of every player after 0, 1, …, R rounds; null before they joined. */
+/** Score of every player after 0, 1, …, R rounds; null before they joined or after they left. */
 export function scoreSeries(game) {
   const { totals } = scoreTable(game);
   const R = game.rounds.length;
@@ -288,7 +310,8 @@ export function scoreSeries(game) {
     const j = joinedAt(game, p);
     const s = [];
     for (let i = 0; i <= R; i++) {
-      if (i < j) s.push(null);
+      const left = leftAt(game, p);
+      if (i < j || (left != null && i > left)) s.push(null);
       else if (i === j) s.push(pl.startScore || 0);
       else s.push(totals[i - 1][p]);
     }
@@ -347,14 +370,15 @@ export function undoLastRound(game, now = Date.now()) {
 
 // ---------- players joining mid-game ----------
 
-/** Average score of the current players, rounded down. */
+/** Average score of the players still in the game, rounded down. */
 export function averageScore(game) {
   const { final } = scoreTable(game);
-  return Math.floor(sum(final) / final.length);
+  const ps = activePlayers(game);
+  return Math.floor(sum(ps.map((p) => final[p])) / ps.length);
 }
 
 export function canAddPlayer(game) {
-  const n = game.players.length;
+  const n = activePlayers(game).length;
   if (n >= MAX_PLAYERS) return fail('errMaxPlayers', { max: MAX_PLAYERS });
   // The next round deals one card more than the last one to everybody, new player included.
   if (maxRounds(n + 1, game.rules.deckSize) <= game.rounds.length) return fail('errNoRoundsLeft', { players: n + 1 });
@@ -380,6 +404,43 @@ export function addPlayer(game, { name, after = null, startScore = 0, now = Date
   game.players.push({ id: p, name: String(name), joinedAt: r, startScore: Math.round(Number(startScore)) || 0 });
   game.seats = seats;
   game.live = { ...newLiveRound(p + 1), dealer: liveDealer };
+  game.updatedAt = now;
+  return OK;
+}
+
+// ---------- players leaving mid-game ----------
+
+export function canLeave(game, p) {
+  if (!game.players[p] || !isActive(game, p)) return fail('errAlreadyLeft');
+  if (activePlayers(game).length - 1 < MIN_PLAYERS) return fail('errMinPlayers', { min: MIN_PLAYERS });
+  return OK;
+}
+
+/** Rounds the game would have if `p` left now and the round count follows the deck. */
+export function roundsAfterLeaving(game, p) {
+  const n = activePlayers(game).length - (isActive(game, p) ? 1 : 0);
+  const max = maxRounds(n, game.rules.deckSize);
+  const r = game.rules.rounds;
+  return r ? Math.min(Math.max(1, r), max) : max;
+}
+
+/**
+ * Player `p` leaves before the current round: their score stays as it is, they keep
+ * their seat but no longer bid or deal. Fewer players fit more rounds in the deck;
+ * `keepRounds` (default) keeps the number of rounds the game had. Entries already
+ * made for the current round are cleared, since the cards have to be dealt again.
+ */
+export function leavePlayer(game, p, { keepRounds = true, now = Date.now() } = {}) {
+  const check = canLeave(game, p);
+  if (!check.ok) return check;
+  const r = game.rounds.length;
+  for (let i = 0; i < r; i++) if (game.rounds[i].dealer == null) game.rounds[i].dealer = dealerIndex(game, i);
+  const before = totalRounds(game);
+  let liveDealer = dealerIndex(game, r);
+  game.players[p].leftAt = r;
+  if (liveDealer === p) liveDealer = nextSeat(game, p, r); // the next player deals instead
+  if (keepRounds && game.rules.rounds == null && totalRounds(game) !== before) game.rules.rounds = before;
+  game.live = { ...newLiveRound(game.players.length), dealer: liveDealer };
   game.updatedAt = now;
   return OK;
 }

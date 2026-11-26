@@ -17,7 +17,8 @@ The app is a small static web app with no build step and no server. Games are sa
 - **Standings** with ties and each player's count of correct bids.
 - **Fix the setup before round 1:** *Edit players & rules* reopens the setup with everything filled in. You can fix a typo, add, remove or reorder players, or change the dealer or rules, and bids already entered are kept.
 - **Add a player mid-game** (*Menu → Add player*): choose their seat and whether they start at 0 or at the average of the current players (rounded down). They play from the current round on. More players means fewer rounds fit in the deck, and the dialog shows the new total.
-- **Undo** the last round, **rename** players, **end early**, and **play again** with the same table.
+- **A player leaves** (*Menu → Player leaves*): their score stays as it is and they no longer bid or deal. If it was their turn to deal, the next player deals. With fewer players more rounds fit in the deck, so you choose between keeping the planned number of rounds or playing all of them. At least 3 players stay in the game.
+- **Undo** the last round, **rename** players, **end early**, and **play again** with the same table. Adding or removing a player can be undone from the confirmation message.
 - **History** of finished games.
 - English, Nederlands and Deutsch; light and dark theme; keeps the screen awake while playing (where supported).
 
@@ -47,7 +48,7 @@ Standard Wizard scoring, adjustable in the game setup:
 
 - **Bids may not add up:** the dealer can't make the total of all bids equal the number of cards. The forbidden value is blocked.
 - **Bomb card:** one trick per round can go to nobody, so tricks may total one less than the cards.
-- **Cloud card:** whoever wins the trick with the cloud must change their bid by one, up or down. During play, tap **Cloud** next to that player and pick the new bid. A bid of 0 can only go up, and there is only one cloud per round. The scoreboard marks bids changed by the cloud.
+- **Cloud card:** whoever wins the trick with the cloud must change their bid by one, up or down. During play, tap **Cloud** next to that player and pick the new bid. A bid of 0 can only go up, a bid can go above the number of cards (bid them all, then win the cloud), and there is only one cloud per round. The scoreboard marks bids changed by the cloud.
 
 Optional rules can be switched on or off during a game under **Menu → Rules**, for example if you forgot to enable the cloud when starting.
 

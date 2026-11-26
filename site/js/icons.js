@@ -22,6 +22,7 @@ const paths = {
   flag: '<path d="M5 21V4M5 4h11l-2 4 2 4H5"/>',
   undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  leave: '<path d="M10 4H5v16h5"/><path d="M15 8l4 4-4 4M19 12H9"/>',
 };
 
 export function icon(name, label) {

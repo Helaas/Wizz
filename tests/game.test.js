@@ -109,7 +109,12 @@ test('cloud: one player may change their bid by one', () => {
   assert.equal(G.validateTricks(g, 1, { ...base, adjust: [0, 0, 1] }).code, 'errCloud', 'needs a trick');
   assert.equal(G.validateTricks(game(3), 1, { ...base, adjust: [1, 0, 0] }).code, 'errCloud', 'rule off');
   assert.deepEqual(G.cloudOptions(g, 1, { bids: [0, 2, 1] }, 0), [0, 1]);
-  assert.deepEqual(G.cloudOptions(g, 1, { bids: [0, 2, 1] }, 1), [0, -1]);
+  assert.deepEqual(G.cloudOptions(g, 1, { bids: [0, 2, 1] }, 1), [0, 1, -1], 'a full bid can still go up');
+  // Bid both cards, win the cloud, go up to 3: allowed, though it can never be made, so it scores as a miss.
+  const over = { bids: [2, 0, 0], tricks: [1, 1, 0], adjust: [1, 0, 0] };
+  assert.equal(G.validateTricks(g, 1, over).ok, true, 'bid above the cards via the cloud');
+  assert.equal(G.roundScore(G.effectiveBid(over, 0), over.tricks[0]), -20);
+  assert.equal(G.validateTricks(g, 1, { bids: [2, 0, 0], tricks: [1, 1, 0], adjust: [2, 0, 0] }).code, 'errCloud', 'only ±1');
   assert.deepEqual(G.cloudOptions(g, 1, { bids: [0, 2, 1] }, 2), [0, 1, -1]);
 });
 
@@ -281,4 +286,67 @@ test('games saved before dealers were recorded keep their dealers when a player 
   assert.equal(G.dealerIndex(g, 3), 1);
   assert.equal(G.dealerIndex(g, 4), 2);
   assert.equal(G.dealerIndex(g, 5), 4, 'E deals after C');
+});
+
+// ---------- players leaving mid-game ----------
+
+test('a player leaves: score frozen, out of bidding and dealing', () => {
+  const g = game(5); // A0 B1 C2 D3 E4, A deals first
+  playRounds(g, 3); // dealers A, B, C
+  const frozen = G.scoreTable(g).final[2];
+  assert.equal(G.dealerIndex(g, 3), 3, 'D would deal round 4');
+  assert.equal(G.leavePlayer(g, 3).ok, true, 'D leaves');
+  assert.equal(G.dealerIndex(g, 3), 4, 'E deals instead');
+  assert.deepEqual(G.biddingOrder(g, 3), [0, 1, 2, 4], 'D no longer bids');
+  assert.deepEqual(G.biddingOrder(g, 2).includes(3), true, 'D still in earlier rounds');
+  assert.equal(G.dealerIndex(g, 2), 2, 'earlier dealers unchanged');
+  playRounds(g, 2);
+  assert.equal(G.dealerIndex(g, 5), 1, 'rotation skips D: E, A, B');
+  const t = G.scoreTable(g);
+  assert.equal(t.final[3], G.scoreTable(g).totals[2][3], 'D keeps the score after round 3');
+  assert.equal(t.deltas[4][3], null, 'no points after leaving');
+  assert.equal(t.played[3], 3);
+  assert.notEqual(t.final[2], frozen, 'others keep scoring');
+  const series = G.scoreSeries(g);
+  assert.equal(series[3][3], t.totals[2][3]);
+  assert.equal(series[3][4], null, 'chart line stops after leaving');
+  assert.equal(G.validateRound(g, 1, g.rounds[1]).ok, true, 'earlier rounds with D still validate');
+});
+
+test('leaving keeps the number of rounds unless asked otherwise', () => {
+  const keep = game(6); // 10 rounds
+  playRounds(keep, 2);
+  assert.equal(G.roundsAfterLeaving(keep, 0), 12, '5 players fit 12 rounds');
+  G.leavePlayer(keep, 0);
+  assert.equal(G.totalRounds(keep), 10, 'kept at 10 by default');
+  const all = game(6);
+  playRounds(all, 2);
+  G.leavePlayer(all, 0, { keepRounds: false });
+  assert.equal(G.totalRounds(all), 12, 'plays all rounds the deck allows');
+});
+
+test('leaving needs three players left and clears the round in progress', () => {
+  const g = game(4);
+  playRounds(g, 1);
+  g.live = G.newLiveRound(4);
+  g.live.bids = [1, 0, null, null];
+  assert.equal(G.leavePlayer(g, 1).ok, true);
+  assert.equal(G.liveHasEntries(g), false);
+  assert.equal(G.canLeave(g, 1).code, 'errAlreadyLeft');
+  assert.equal(G.canLeave(g, 0).code, 'errMinPlayers');
+  assert.equal(G.leavePlayer(g, 0).code, 'errMinPlayers');
+});
+
+test('joining after someone left counts only the players still in the game', () => {
+  const g = game(10);
+  playRounds(g, 2);
+  assert.equal(G.canAddPlayer(g).code, 'errMaxPlayers');
+  G.leavePlayer(g, 9);
+  assert.equal(G.canAddPlayer(g).ok, true, 'a free seat again');
+  const before = G.scoreTable(g).final;
+  const active = before.filter((_, p) => p !== 9);
+  assert.equal(G.averageScore(g), Math.floor(active.reduce((a, b) => a + b, 0) / 9), 'average of the 9 still playing');
+  G.addPlayer(g, { name: 'K', startScore: 0 });
+  assert.equal(G.biddingOrder(g, 2).length, 10);
+  assert.equal(G.biddingOrder(g, 2).includes(9), false);
 });

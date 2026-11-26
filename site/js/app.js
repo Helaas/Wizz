@@ -183,7 +183,7 @@ function viewHome() {
       <div class="resume-main">
         <p class="eyebrow">${t('inProgress')}</p>
         <p class="resume-title">${t('roundOfShort', { r: Math.min(cur.rounds.length + 1, total), n: total })}</p>
-        <p class="muted small clamp">${esc(cur.players.map((p) => p.name).join(', '))}</p>
+        <p class="muted small clamp">${esc(G.activePlayers(cur).map((p) => cur.players[p].name).join(', '))}</p>
       </div>
       <button class="btn primary" data-action="continue">${t('continueGame')}</button>
     </section>`;
@@ -247,12 +247,12 @@ function newDraft(from, { edit = false } = {}) {
     rules.rounds = null;
     return { names: ['', '', ''], ids: [null, null, null], firstDealer: 0, rules, showScoring: false, editingId: null };
   }
-  const order = G.seatOrder(from);
+  const order = G.seatOrder(from).filter((p) => G.isActive(from, p));
   const dealerSeat = order.indexOf(edit ? G.dealerIndex(from, 0) : from.firstDealer);
   return {
     names: order.map((p) => from.players[p].name),
     ids: edit ? order : order.map(() => null),
-    firstDealer: edit ? dealerSeat : (dealerSeat + 1) % order.length,
+    firstDealer: edit ? dealerSeat : (dealerSeat + 1) % order.length, // a first dealer who left gives -1 → seat 0
     rules,
     showScoring: false,
     editingId: edit ? from.id : null,
@@ -680,6 +680,7 @@ function viewStandings(game) {
     const parts = [];
     if (played[p]) parts.push(t('hits', { hits: hits[p], rounds: played[p] }));
     if (pl.joinedAt) parts.push(t('joinedNote', { r: pl.joinedAt + 1, n: fmt(pl.startScore || 0) }));
+    if (pl.leftAt != null) parts.push(t('leftNote', { r: pl.leftAt }));
     return parts.length ? `<span class="muted small">${esc(parts.join(' · '))}</span>` : '';
   };
   const rows = G.ranking(final)
@@ -696,13 +697,15 @@ function viewStandings(game) {
 }
 
 function boardTable(game, isLive) {
-  const n = game.players.length;
   const R = game.rounds.length;
   const total = G.totalRounds(game);
   const { deltas, totals, final } = G.scoreTable(game);
   const best = R ? Math.max(...final) : null;
   const head = game.players
-    .map((pl, p) => `<th scope="col"><span class="th-inner">${swatch(p)}<span class="th-name">${esc(pl.name)}</span></span></th>`)
+    .map((pl, p) => {
+      const left = !G.isActive(game, p);
+      return `<th scope="col"${left ? ` class="left" title="${esc(t('leftNote', { r: pl.leftAt }))}"` : ''}><span class="th-inner">${swatch(p)}<span class="th-name">${esc(pl.name)}</span></span></th>`;
+    })
     .join('');
   let body = '';
   for (let r = 0; r < R; r++) {
@@ -728,6 +731,7 @@ function boardTable(game, isLive) {
     const live = game.live;
     const cells = game.players
       .map((_, p) => {
+        if (!G.inRound(game, p, R)) return '<td class="pending na">–</td>';
         if (!live || live.bids[p] == null) return '<td class="pending"></td>';
         const adj = (live.adjust && live.adjust[p]) || 0;
         const n = adj ? `${live.bids[p]}→${live.bids[p] + adj}` : live.bids[p];
@@ -736,7 +740,8 @@ function boardTable(game, isLive) {
       .join('');
     body += `<tr class="current"><th scope="row" class="rc"><span class="rnum">${R + 1}</span></th>${cells}</tr>`;
     for (let r = R + 1; r < total; r++) {
-      body += `<tr class="future"><th scope="row" class="rc"><span class="rnum">${r + 1}</span></th>${'<td></td>'.repeat(n)}</tr>`;
+      const cells = game.players.map((_, p) => (G.isActive(game, p) ? '<td></td>' : '<td class="na">–</td>')).join('');
+      body += `<tr class="future"><th scope="row" class="rc"><span class="rnum">${r + 1}</span></th>${cells}</tr>`;
     }
   }
   const foot = final
@@ -882,6 +887,7 @@ function openMenu() {
       ${
         R
           ? `<button type="button" class="menu-item" data-action="m-add">${icon('plus')}<span>${t('addPlayer')}</span></button>
+             <button type="button" class="menu-item" data-action="m-leave">${icon('leave')}<span>${t('leavePlayer')}</span></button>
              <button type="button" class="menu-item" data-action="m-rename">${icon('user')}<span>${t('renamePlayers')}</span></button>`
           : `<button type="button" class="menu-item" data-action="m-edit-setup">${icon('edit')}<span>${t('editSetup')}</span></button>`
       }
@@ -903,6 +909,9 @@ function openMenu() {
       } else if (a === 'm-add') {
         closeDialog();
         openAddPlayer(game);
+      } else if (a === 'm-leave') {
+        closeDialog();
+        openLeavePlayer(game);
       } else if (a === 'm-edit-setup') {
         closeDialog();
         actions['edit-setup']();
@@ -963,17 +972,43 @@ function openRename(game) {
   });
 }
 
+/** A radio-style choice row used in dialogs. */
+function optionButton({ action, value, on, title, desc = '', valueText = '' }) {
+  return `<button type="button" class="option${on ? ' on' : ''}" aria-pressed="${on}" data-action="${action}" data-v="${value}" data-key="${action}-${value}">
+      <span class="option-radio" aria-hidden="true"></span>
+      <span class="option-text"><span class="option-title">${title}</span>${desc ? `<span class="option-desc">${desc}</span>` : ''}</span>
+      ${valueText !== '' ? `<span class="option-value">${valueText}</span>` : ''}
+    </button>`;
+}
+
+/** Confirm a change to the players with an Undo that restores the game as it was. */
+function undoablePlayerToast(message, snapshot) {
+  toast(message, {
+    action: {
+      label: t('undo'),
+      fn: () => {
+        const cur = data.current;
+        if (!cur || cur.id !== snapshot.id || cur.rounds.length !== snapshot.rounds.length) return;
+        data.current = snapshot;
+        rowEdit = null;
+        persist();
+        render();
+      },
+    },
+  });
+}
+
 /** A player joins a game in progress: name, seat, and a start score of 0 or the average. */
 function openAddPlayer(game) {
   const can = G.canAddPlayer(game);
   if (!can.ok) return toast(t(can.code, can.params), { error: true });
-  const n = game.players.length;
+  const n = G.activePlayers(game).length;
   const r = game.rounds.length;
-  const seats = G.seatOrder(game);
+  const seats = G.seatOrder(game).filter((p) => G.isActive(game, p));
   const avg = G.averageScore(game);
   const from = G.totalRounds(game);
   const to = G.totalRounds({ ...game, players: [...game.players, { name: '' }] });
-  const placeholder = t('playerN', { n: n + 1 });
+  const placeholder = t('playerN', { n: game.players.length + 1 });
   const st = { name: '', after: seats[seats.length - 1], start: null, error: '' };
   openDialog({
     title: t('addPlayer'),
@@ -983,11 +1018,8 @@ function openAddPlayer(game) {
           (p) => `<button type="button" class="chip wide${st.after === p ? ' on' : ''}" aria-pressed="${st.after === p}" data-action="ap-after" data-p="${p}" data-key="ap-after-${p}">${swatch(p)}<span>${esc(game.players[p].name)}</span></button>`
         )
         .join('');
-      const option = (key, title, desc) => `<button type="button" class="option${st.start === key ? ' on' : ''}" aria-pressed="${st.start === key}" data-action="ap-start" data-v="${key}" data-key="ap-start-${key}">
-          <span class="option-radio" aria-hidden="true"></span>
-          <span class="option-text"><span class="option-title">${title}</span>${desc ? `<span class="option-desc">${desc}</span>` : ''}</span>
-          <span class="option-value">${fmt(key === 'avg' ? avg : 0)}</span>
-        </button>`;
+      const option = (key, title, desc) =>
+        optionButton({ action: 'ap-start', value: key, on: st.start === key, title, desc, valueText: fmt(key === 'avg' ? avg : 0) });
       const notes = [t('joinsFrom', { r: r + 1 })];
       if (to !== from) notes.push(t('roundsChange', { players: n + 1, from, to }));
       if (G.liveHasEntries(game)) notes.push(t('liveCleared', { players: n + 1 }));
@@ -1022,6 +1054,7 @@ function openAddPlayer(game) {
           return;
         }
         const startScore = st.start === 'avg' ? avg : 0;
+        const snapshot = JSON.parse(JSON.stringify(game));
         const res = G.addPlayer(game, { name, after: st.after, startScore });
         if (!res.ok) {
           st.error = t(res.code, res.params);
@@ -1032,7 +1065,66 @@ function openAddPlayer(game) {
         persist();
         closeDialog();
         go('play', true);
-        toast(t('playerAdded', { name, n: fmt(startScore) }));
+        undoablePlayerToast(t('playerAdded', { name, n: fmt(startScore) }), snapshot);
+      }
+    },
+  });
+}
+
+/** A player leaves: their score stays, and they no longer bid or deal. */
+function openLeavePlayer(game) {
+  const r = game.rounds.length;
+  const active = G.seatOrder(game).filter((p) => G.isActive(game, p));
+  if (active.length <= G.MIN_PLAYERS) return toast(t('errMinPlayers', { min: G.MIN_PLAYERS }), { error: true });
+  const { final } = G.scoreTable(game);
+  const st = { p: null, keep: true };
+  const roundsNow = G.totalRounds(game);
+  openDialog({
+    title: t('leavePlayer'),
+    body: () => {
+      const chips = active
+        .map(
+          (p) => `<button type="button" class="chip wide${st.p === p ? ' on' : ''}" aria-pressed="${st.p === p}" data-action="lv-who" data-p="${p}" data-key="lv-who-${p}">${swatch(p)}<span>${esc(game.players[p].name)}</span></button>`
+        )
+        .join('');
+      let details = '';
+      if (st.p != null) {
+        const name = game.players[st.p].name;
+        const notes = [t('leaveNote', { name, n: fmt(final[st.p]), r: r + 1 })];
+        if (G.dealerIndex(game, r) === st.p) notes.push(t('leaveDealer', { name: game.players[G.nextSeat(game, st.p, r)].name }));
+        if (G.liveHasEntries(game)) notes.push(t('liveCleared', { players: active.length - 1 }));
+        const roundsAll = G.roundsAfterLeaving(game, st.p);
+        const choice =
+          roundsAll !== roundsNow
+            ? `<div><p class="label">${t('rounds')}</p><div class="options">
+                ${optionButton({ action: 'lv-rounds', value: 'keep', on: st.keep, title: t('leaveKeepRounds', { n: roundsNow }) })}
+                ${optionButton({ action: 'lv-rounds', value: 'all', on: !st.keep, title: t('leaveAllRounds', { n: roundsAll }), desc: t('leaveAllRoundsHint') })}
+              </div></div>`
+            : '';
+        details = `${choice}<ul class="notes">${notes.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`;
+      }
+      return `<div><p class="label">${t('leaveWho')}</p><div class="chip-row">${chips}</div></div>${details}`;
+    },
+    footer: () => `<button type="button" class="btn ghost" data-action="dlg-cancel">${t('cancel')}</button>
+      <button type="button" class="btn danger-solid" data-action="dlg-ok" ${st.p == null ? 'disabled' : ''}>${t('leaveConfirm')}</button>`,
+    onAction(a, el) {
+      if (a === 'lv-who') {
+        st.p = Number(el.dataset.p);
+        renderDialog();
+      } else if (a === 'lv-rounds') {
+        st.keep = el.dataset.v === 'keep';
+        renderDialog();
+      } else if (a === 'dlg-ok') {
+        const name = game.players[st.p].name;
+        const score = final[st.p];
+        const snapshot = JSON.parse(JSON.stringify(game));
+        const res = G.leavePlayer(game, st.p, { keepRounds: st.keep });
+        if (!res.ok) return toast(t(res.code, res.params), { error: true });
+        rowEdit = null;
+        persist();
+        closeDialog();
+        go('play', true);
+        undoablePlayerToast(t('playerLeft', { name, n: fmt(score) }), snapshot);
       }
     },
   });
